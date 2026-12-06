@@ -207,8 +207,12 @@ def _gateway_health(monkeypatch, handler):
     return asyncio.run(run())
 
 
-def test_gateway_health_stays_degraded_and_names_the_failure(monkeypatch):
-    """Overall status remains healthy/degraded. A 429 does not cause a second GET."""
+def test_gateway_health_reports_waking_for_converter_429(monkeypatch):
+    """A converter 429 is a cold start, not a failed dependency.
+
+    Overall status is waking, not degraded. A 429 does not cause a second GET.
+    Existing fields stay; waking is an added status value.
+    """
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -218,11 +222,11 @@ def test_gateway_health_stays_degraded_and_names_the_failure(monkeypatch):
         return httpx.Response(429)
 
     result = _gateway_health(monkeypatch, handler)
-    assert result.status == "degraded"
+    assert result.status == "waking"
     assert result.service_name == "api-gateway"
     assert result.dependencies["auth"] == "healthy"
     assert result.dependencies["library"] == "healthy"
-    assert result.dependencies["converter"] == "unhealthy:GET converter.example/ HTTP 429"
+    assert result.dependencies["converter"] == "waking:GET converter.example/ HTTP 429"
     # Scan is probed at `/` only. A missing `/health` must not be requested.
     assert ("converter.example", "/health") not in seen
     assert ("converter.example", "/") in seen
@@ -342,7 +346,7 @@ def test_rate_limit_is_not_retried_on_the_short_cache_window(monkeypatch):
         )
         assert second.dependencies[name] == first.dependencies[name]
     assert first.dependencies["converter"] == (
-        "unhealthy:GET converter.example/ HTTP 429 hibernate-rate-limited"
+        "waking:GET converter.example/ HTTP 429 hibernate-rate-limited"
     )
     assert second.dependencies["converter"] == first.dependencies["converter"]
     # One request per service. The second /health is served from the backoff.
@@ -412,3 +416,103 @@ def test_detailed_health_probes_again_after_the_cache_window(monkeypatch):
 
     asyncio.run(run())
     assert calls["n"] == 6
+
+def test_gateway_health_reports_waking_on_converter_timeout(monkeypatch):
+    """A ReadTimeout on scan is a cold start, so overall status is waking."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "converter.example":
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(200)
+
+    result = _gateway_health(monkeypatch, handler)
+    assert result.status == "waking"
+    assert result.dependencies["converter"] == "waking:GET converter.example/ ReadTimeout"
+    assert result.dependencies["auth"] == "healthy"
+    assert result.dependencies["library"] == "healthy"
+
+
+def test_gateway_health_stays_degraded_when_another_service_fails(monkeypatch):
+    """Waking scan must not hide a real auth or library failure."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "converter.example":
+            raise httpx.ReadTimeout("timed out")
+        if request.url.host == "auth.example":
+            return httpx.Response(502)
+        return httpx.Response(200)
+
+    result = _gateway_health(monkeypatch, handler)
+    assert result.status == "degraded"
+    assert result.dependencies["converter"].startswith("waking:")
+    assert "HTTP 502" in result.dependencies["auth"]
+    assert result.dependencies["library"] == "healthy"
+
+
+def test_gateway_health_returns_waking_before_slow_scan_finishes(monkeypatch):
+    """/health stays inside the budget while the long scan probe continues."""
+    monkeypatch.setattr(gateway, "HEALTH_PROBE_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(gateway, "CONVERTER_PROBE_TIMEOUT", 2.0)
+
+    async def run():
+        gateway.clear_health_probe_cache()
+        release = asyncio.Event()
+
+        class Transport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.host == "converter.example":
+                    await release.wait()
+                    return httpx.Response(200, request=request)
+                return httpx.Response(200, request=request)
+
+        async with httpx.AsyncClient(transport=Transport()) as client:
+            monkeypatch.setattr(gateway, "http_client", client)
+            monkeypatch.setattr(
+                gateway,
+                "SERVICES",
+                {
+                    "auth": "https://auth.example",
+                    "converter": "https://converter.example",
+                    "library": "https://library.example",
+                },
+            )
+            started = asyncio.get_event_loop().time()
+            first = await gateway.detailed_health_check()
+            elapsed = asyncio.get_event_loop().time() - started
+            release.set()
+            # Let the background probe finish and populate the cache.
+            inflight = list(gateway._health_probe_inflight.values())
+            if inflight:
+                await asyncio.gather(*inflight)
+            second = await gateway.detailed_health_check()
+            return first, second, elapsed
+
+    first, second, elapsed = asyncio.run(run())
+    assert first.status == "waking"
+    assert first.dependencies["converter"] == "waking:ProbeInProgress"
+    assert first.dependencies["auth"] == "healthy"
+    assert first.dependencies["library"] == "healthy"
+    assert elapsed < 1.0
+    assert second.status == "healthy"
+    assert second.dependencies["converter"] == "healthy"
+
+
+def test_overall_health_status_values():
+    assert gateway.overall_health_status(
+        {"auth": "healthy", "converter": "healthy", "library": "healthy"}
+    ) == "healthy"
+    assert gateway.overall_health_status(
+        {
+            "auth": "healthy",
+            "converter": "waking:GET scan.example/ ReadTimeout",
+            "library": "healthy",
+        }
+    ) == "waking"
+    assert gateway.overall_health_status(
+        {
+            "auth": "unhealthy:GET auth.example/health HTTP 502",
+            "converter": "waking:ProbeInProgress",
+            "library": "healthy",
+        }
+    ) == "degraded"
+
