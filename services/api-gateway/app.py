@@ -342,8 +342,13 @@ HEALTH_PROBE_CACHE_SECONDS = 20.0
 # inside the penalty and armed another wait. Three minutes is long enough
 # for that penalty to end before the single retry. Applies to every service.
 RATE_LIMIT_PROBE_BACKOFF_SECONDS = 180.0
-# /health must answer inside Render's 5s health-check limit. Probes run
-# together and this request does not wait longer than this.
+# Scan's free-tier cold start was about 21s on 2026-12-05. The converter
+# probe may wait this long in the background. /health itself still returns
+# within HEALTH_PROBE_BUDGET_SECONDS and reports waking until it finishes.
+CONVERTER_PROBE_TIMEOUT = 35.0
+# /health must stay fast. Render probes `/`, not `/health`, but a long wait
+# still makes monitors time out. Probes run together and this request does
+# not wait longer than this.
 HEALTH_PROBE_BUDGET_SECONDS = 4.0
 # base URL -> (monotonic time, probe result)
 _health_probe_cache: Dict[str, Tuple[float, str]] = {}
@@ -420,10 +425,70 @@ def probe_paths_for(service_name: str) -> tuple:
     return DEFAULT_PROBE_PATHS
 
 
+def probe_timeout_for(service_name: str) -> float:
+    """Scan needs a long probe so a free-tier cold start can finish."""
+    if service_name == "converter":
+        return CONVERTER_PROBE_TIMEOUT
+    return HEALTH_PROBE_TIMEOUT
+
+
+_CONVERTER_WAKE_MARKERS = (
+    "ReadTimeout",
+    "WriteTimeout",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "TimeoutException",
+    "ConnectError",
+    "ProbeTimeout",
+    "ProbeInProgress",
+)
+
+
+def is_waking_result(result: str) -> bool:
+    """True when a converter probe looks like a free-tier cold start."""
+    if not result or result == "healthy":
+        return False
+    if result.startswith("waking"):
+        return True
+    if "HTTP 429" in result:
+        return True
+    return any(marker in result for marker in _CONVERTER_WAKE_MARKERS)
+
+
+def as_waking(result: str) -> str:
+    """Keep the diagnostic suffix, but use the waking prefix."""
+    if result == "healthy" or result.startswith("waking"):
+        return result
+    for prefix in ("unhealthy:", "unavailable:"):
+        if result.startswith(prefix):
+            return "waking:" + result[len(prefix):]
+    return f"waking:{result}"
+
+
+def classify_converter_probe(result: str) -> str:
+    """Map scan cold-start failures to waking; leave real failures as-is."""
+    if result == "healthy":
+        return result
+    if is_waking_result(result):
+        return as_waking(result)
+    return result
+
+
+def overall_health_status(service_status: Dict[str, str]) -> str:
+    """``healthy``, ``waking`` while scan is coming up, or ``degraded``."""
+    values = list(service_status.values())
+    if all(status == "healthy" for status in values):
+        return "healthy"
+    if all(status == "healthy" or status.startswith("waking") for status in values):
+        return "waking"
+    return "degraded"
+
+
 async def probe_service(
     service_url: str,
     client: Optional[httpx.AsyncClient] = None,
     paths: tuple = DEFAULT_PROBE_PATHS,
+    timeout: float = HEALTH_PROBE_TIMEOUT,
 ) -> str:
     """Return ``healthy`` or a diagnosable ``unhealthy`` / ``unavailable`` string.
 
@@ -455,7 +520,7 @@ async def probe_service(
     for path in paths:
         label = f"{host}{path}"
         try:
-            response = await http.get(f"{base}{path}", timeout=HEALTH_PROBE_TIMEOUT)
+            response = await http.get(f"{base}{path}", timeout=timeout)
         except Exception as exc:
             # Still try `/`. A timeout on `/health` during wake-up often
             # clears by the time the root path is requested.
@@ -475,14 +540,21 @@ async def probe_service(
     return f"{kind}:{'; '.join(attempts)}"
 
 
-async def _probe_and_store(base: str, paths: tuple) -> str:
+async def _probe_and_store(
+    base: str,
+    paths: tuple,
+    timeout: float = HEALTH_PROBE_TIMEOUT,
+    classify_waking: bool = False,
+) -> str:
     """Run one probe and remember it. The caller must not cancel this task."""
     try:
-        result = await probe_service(base, paths=paths)
+        result = await probe_service(base, paths=paths, timeout=timeout)
     except Exception as exc:
         # A cancelled or failed probe must not be cached as a 429, or the
         # backoff would hide a service that is already up.
         result = f"unavailable:{type(exc).__name__}"
+    if classify_waking:
+        result = classify_converter_probe(result)
     if base:
         _health_probe_cache[base] = (time.monotonic(), result)
     return result
@@ -491,6 +563,8 @@ async def _probe_and_store(base: str, paths: tuple) -> str:
 async def cached_probe_service(
     service_url: str,
     paths: tuple = DEFAULT_PROBE_PATHS,
+    timeout: float = HEALTH_PROBE_TIMEOUT,
+    classify_waking: bool = False,
 ) -> str:
     """Return a recent probe, or start one and share it with other callers.
 
@@ -510,7 +584,14 @@ async def cached_probe_service(
             return cached
         task = _health_probe_inflight.get(base)
         if task is None or task.done():
-            task = asyncio.create_task(_probe_and_store(base, paths))
+            task = asyncio.create_task(
+                _probe_and_store(
+                    base,
+                    paths,
+                    timeout=timeout,
+                    classify_waking=classify_waking,
+                )
+            )
             if base:
                 _health_probe_inflight[base] = task
     return await task
@@ -532,20 +613,29 @@ async def health_check():
 async def detailed_health_check():
     """Detailed health check with service dependencies.
 
-    Overall ``status`` stays ``healthy`` or ``degraded``. Each dependency is
-    ``healthy``, or ``unhealthy`` / ``unavailable`` plus the status code or
-    exception type from the probe.
+    Overall ``status`` is ``healthy``, ``waking`` while the converter (scan)
+    is coming up from a free-tier sleep, or ``degraded`` when a dependency
+    has actually failed. Each dependency is ``healthy``, ``waking`` plus the
+    reason, or ``unhealthy`` / ``unavailable`` plus the status code or
+    exception type from the probe. Existing fields are unchanged; ``waking``
+    is an additional status value.
 
     The three probes run together. This response waits at most
-    ``HEALTH_PROBE_BUDGET_SECONDS`` so a slow 429 cannot blow Render's 5s
-    health-check limit and restart the gateway. The probe itself keeps
-    running and fills the cache for the next call.
+    ``HEALTH_PROBE_BUDGET_SECONDS`` so /health stays fast. The converter
+    probe may continue up to ``CONVERTER_PROBE_TIMEOUT`` and fills the cache
+    for the next call. Render probes this process at ``/``, not ``/health``.
     """
     service_status = {}
 
     async def one(service_name: str, service_url: str):
+        classify_waking = service_name == "converter"
         task = asyncio.create_task(
-            cached_probe_service(service_url, probe_paths_for(service_name))
+            cached_probe_service(
+                service_url,
+                probe_paths_for(service_name),
+                timeout=probe_timeout_for(service_name),
+                classify_waking=classify_waking,
+            )
         )
         try:
             # shield: hitting the budget must not cancel the probe. Cancelling
@@ -554,9 +644,15 @@ async def detailed_health_check():
             result = await asyncio.wait_for(asyncio.shield(task), timeout=HEALTH_PROBE_BUDGET_SECONDS)
         except asyncio.TimeoutError:
             cached = _cached_probe_result(normalize_service_base_url(service_url))
-            result = cached if cached is not None else "unavailable:ProbeTimeout"
+            if cached is not None:
+                result = cached
+            elif classify_waking:
+                result = "waking:ProbeInProgress"
+            else:
+                result = "unavailable:ProbeTimeout"
         if result != "healthy":
-            logger.warning(
+            log = logger.info if result.startswith("waking") else logger.warning
+            log(
                 "Health probe for %s (%s) returned %s",
                 service_name,
                 service_url,
@@ -569,11 +665,9 @@ async def detailed_health_check():
     ):
         service_status[service_name] = result
 
-    all_healthy = all(status == "healthy" for status in service_status.values())
-
     return HealthCheck(
         service_name="api-gateway",
-        status="healthy" if all_healthy else "degraded",
+        status=overall_health_status(service_status),
         version="1.0.0",
         timestamp=datetime.utcnow(),
         database_connected=True,  # Gateway doesn't have direct DB connection
